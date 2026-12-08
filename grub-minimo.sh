@@ -7,6 +7,8 @@
 #  sudo bash grub-minimo.sh --aplicar        aplicar tema e iconos y ocultar entradas
 #  sudo bash grub-minimo.sh --restaurar      volver a tu menú de antes
 #  sudo bash grub-minimo.sh --estado         ver qué hay ahora en el menú
+#  sudo bash grub-minimo.sh --listar-entradas ver las entradas numeradas (para --entradas)
+#  sudo bash grub-minimo.sh --deshacer       volver a como estaba antes del último cambio
 #
 #  Opciones:  --fondo IMAGEN    usar una imagen de fondo: el nombre de una imagen de la
 #                               carpeta Imagenes/ del proyecto o cualquier ruta
@@ -14,6 +16,12 @@
 #             --oscurecer N     oscurecer la imagen, 0–90 % (por defecto 0: brillo completo)
 #             --sin-fondo       quitar la imagen y volver al fondo liso
 #             --mantener-uefi   no ocultar «UEFI Firmware Settings»
+#             --entradas "2 1 4"   ver solo esas entradas y en ese orden (números de
+#                               --listar-entradas); la primera es la que arranca sola
+#             --todas-las-entradas volver a ver todas, en el orden normal
+#             --espera N        segundos antes de arrancar la opción predeterminada (1–600)
+#             --espera sin-limite  el menú espera hasta que elijas
+#             --espera sistema  volver al tiempo de /etc/default/grub
 #             --si              no preguntar (responde «sí» a la confirmación)
 #
 #  Qué hace, sin borrar nada:
@@ -24,6 +32,8 @@
 #     sin editar el archivo que las crea.
 #   · Deja intactas el resto de entradas (Windows, Fortnite, otros sistemas)
 #     y mantiene os-prober activo para que aparezcan sistemas nuevos.
+#   · Opcional: eliges qué entradas se ven y en qué orden (un generador
+#     10_menu_minimo las junta y ordena) y el tiempo de espera del menú.
 #   · Genera el menú nuevo en un entorno aislado y lo valida antes de instalarlo.
 # ============================================================================
 # shellcheck disable=SC1090  # se cargan los archivos de configuración de GRUB del sistema
@@ -31,7 +41,7 @@ set -euo pipefail
 shopt -s nullglob
 
 readonly APP="grub-minimo"
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.1"
 DIR_SCRIPT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 readonly DIR_SCRIPT
 readonly TEMA_ORIGEN="$DIR_SCRIPT/tema"
@@ -45,6 +55,7 @@ readonly GRUBENV="/boot/grub/grubenv"
 readonly TEMA_DESTINO="/boot/grub/themes/$APP"
 readonly DROPIN="$DEFAULT_GRUB_D/99-$APP.cfg"
 readonly SUFIJO="_minimo"   # envoltorios: /etc/grub.d/<original>_minimo
+readonly MENU_ORDEN="$GRUB_D/10_menu$SUFIJO"   # junta, filtra y ordena las entradas elegidas
 readonly RESPALDOS="/var/backups/$APP"
 readonly ESTADO="$RESPALDOS/estado"
 readonly MARCA="# Creado por GRUB-MINIMO"
@@ -62,6 +73,17 @@ ICONOS=""            # gris | color; vacío = el elegido la última vez
 FONDO_LISTO=""       # imagen ya convertida para esta ejecución
 STAGE=""             # tema preparado dentro de /boot/grub, antes de instalarlo
 DESTINO_CREADO=0
+ESPERA=""; ESPERA_FIJADA=0    # --espera: segundos, -1 (sin límite) o vacío (el del sistema)
+ORDEN_ELEGIDO=""; OCULTAS_ELEGIDAS=""; ENTRADAS_FIJADAS=0   # claves id:… o titulo:…, una por línea
+PEDIR_ENTRADAS=0              # elegir las entradas en pantalla
+LISTA_ENTRADAS=""             # números dados con --entradas
+CONSOLIDAR=""                 # generadores cuyas entradas junta y ordena MENU_ORDEN
+ORDEN_FINAL=""; OCULTAS_FINAL=""      # claves tal como quedarán en este menú
+ORDEN_GUARDAR=""; OCULTAS_GUARDAR=""  # lo mismo más las que hoy no aparecen (disco desconectado…)
+DEFAULT_TITULO=""             # la que arranca sola al acabarse el tiempo
+BASE=""                       # menú de prueba con todas las entradas, sin filtrar ni ordenar
+declare -a CAT_CLAVES=() LISTA_VISIBLES=() LISTA_OCULTAS=() NUEVAS=()
+declare -A CAT_TIT=() CAT_TIPO=()
 
 # --- Utilidades de salida ---------------------------------------------------
 if [[ -t 1 ]]; then
@@ -233,6 +255,9 @@ respaldar() {
   tar -C / -cpzf "$dir/respaldo.tar.gz" "${rutas[@]}"
   tar -tzf "$dir/respaldo.tar.gz" >/dev/null || morir "El respaldo quedó dañado; no sigo."
   cp -p "$GRUB_CFG" "$dir/grub.cfg"
+  # Estado y preferencias de GRUB-MINIMO, para poder deshacer exactamente (vacío = no había).
+  if [[ -f $ESTADO ]]; then cp -p "$ESTADO" "$dir/estado"; else : >"$dir/estado"; fi
+  if [[ -f $PREFERENCIAS ]]; then cp -p "$PREFERENCIAS" "$dir/preferencias"; else : >"$dir/preferencias"; fi
   # El primer respaldo se guarda aparte y nunca se sobrescribe.
   [[ -e "$RESPALDOS/original" ]] || ln -s "$fecha" "$RESPALDOS/original"
   # Se conservan los 10 respaldos más recientes además del original.
@@ -243,6 +268,59 @@ respaldar() {
   done < <(find "$RESPALDOS" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort -r | tail -n +11)
   RESPALDO_ACTUAL="$dir"
   ok "Respaldo guardado en $dir"
+}
+
+# Vuelve a la configuración de GRUB-MINIMO de un respaldo, sobre las carpetas dadas
+# (las reales o copias para probar). Solo toca lo que este script cambia: sus propios
+# archivos (envoltorios, 10_menu_minimo, 99-grub-minimo.cfg) y el permiso de ejecución
+# de los generadores. El contenido de los archivos de GRUB y /etc/default/grub no se
+# toca: si GRUB se actualizó después del respaldo, se queda la versión nueva.
+# El orden importa: en ningún momento falta quien genere cada entrada, aunque se corte.
+aplicar_respaldo() {  # carpeta_de_respaldo grub.d default.d
+  local dir=$1 gd=$2 dd=$3 t f b
+  t="$(mktemp -d "$TMP/respaldo.XXXXXX")"
+  tar -C "$t" -xpzf "$dir/respaldo.tar.gz" || return 1
+  mkdir -p "$dd"
+  # 1. Los archivos de GRUB-MINIMO del respaldo, ejecutables por ahora (cada envoltorio
+  #    se salta solo si su original aún es ejecutable, así que no duplica nada).
+  for f in "$t/etc/grub.d"/* "$t/etc/default/grub.d"/*; do
+    grep -q 'Creado por GRUB-MINIMO' "$f" 2>/dev/null || continue
+    if [[ $f == "$t/etc/grub.d/"* ]]; then
+      escribir_atomico "$gd/${f##*/}" 0755 <"$f" || return 1
+    else
+      escribir_atomico "$dd/${f##*/}" 0644 <"$f" || return 1
+    fi
+  done
+  # 2. Permisos de ejecución como estaban (los originales y los de GRUB-MINIMO).
+  for f in "$t/etc/grub.d"/*; do
+    b="$gd/${f##*/}"
+    [[ -e $b ]] || continue
+    if [[ -x $f ]]; then chmod a+x "$b"; else chmod a-x "$b"; fi
+  done
+  # 3. Fuera lo que GRUB-MINIMO creó después del respaldo.
+  for f in "$gd"/* "$dd"/*; do
+    grep -q 'Creado por GRUB-MINIMO' "$f" 2>/dev/null || continue
+    if [[ $f == "$gd/"* ]]; then b="$t/etc/grub.d/${f##*/}"; else b="$t/etc/default/grub.d/${f##*/}"; fi
+    [[ -e $b ]] || rm -f -- "$f"
+  done
+  rm -rf "$t"
+}
+
+restaurar_archivos() {  # carpeta de respaldo → el sistema real como estaba en él
+  local dir=$1 saved t
+  aplicar_respaldo "$dir" "$GRUB_D" "$DEFAULT_GRUB_D" || return 1
+  # La opción guardada en grubenv (si el respaldo la tenía).
+  t="$(mktemp -d "$TMP/grubenv.XXXXXX")"
+  if tar -C "$t" -xzf "$dir/respaldo.tar.gz" boot/grub/grubenv 2>/dev/null && [[ -f $GRUBENV ]]; then
+    saved="$(grub-editenv "$t/boot/grub/grubenv" list 2>/dev/null | sed -n 's/^saved_entry=//p' | head -n1)"
+    if [[ -n $saved ]]; then grub-editenv "$GRUBENV" set saved_entry="$saved"
+    else grub-editenv "$GRUBENV" unset saved_entry 2>/dev/null || true; fi
+  fi
+  rm -rf "$t"
+  if [[ -s $dir/estado ]]; then cp -p "$dir/estado" "$ESTADO"; else rm -f "$ESTADO"; fi
+  if [[ -s $dir/preferencias ]]; then cp -p "$dir/preferencias" "$PREFERENCIAS"
+  elif [[ -e $dir/preferencias ]]; then rm -f "$PREFERENCIAS"; fi
+  return 0
 }
 
 # --- Cambios en la configuración --------------------------------------------
@@ -303,10 +381,17 @@ envoltorios_sobrantes() {  # envueltos antes que ya no hace falta envolver
   comm -23 <(generadores_envueltos) <(generadores_a_envolver)
 }
 
+# Escribe la entrada estándar en un archivo de golpe: se escribe al lado con un nombre
+# que grub-mkconfig ignora (empieza por punto) y se renombra, así nunca queda a medias.
+escribir_atomico() {  # destino permisos
+  local t; t="$(dirname "$1")/.$(basename "$1").nuevo"
+  cat >"$t" && chmod "$2" "$t" && mv -f "$t" "$1"
+}
+
 escribir_envoltorio() {  # destino nombre_del_original
   local filtrar=0
   [[ $2 == 10_linux ]] && filtrar=1
-  sed -e "s|@ORIGINAL@|$2|g" -e "s|@FILTRAR@|$filtrar|g" >"$1" <<'EOF'
+  sed -e "s|@ORIGINAL@|$2|g" -e "s|@FILTRAR@|$filtrar|g" <<'EOF' | escribir_atomico "$1" 0755
 #!/bin/sh
 # Creado por GRUB-MINIMO (grub-minimo.sh). Para quitarlo usa: grub-minimo.sh --restaurar
 #
@@ -341,7 +426,6 @@ printf '%s\n' "$salida" | awk '
   { print }
 '
 EOF
-  chmod 0755 "$1"
 }
 
 escribir_dropin() {  # destino default_nuevo
@@ -355,11 +439,17 @@ escribir_dropin() {  # destino default_nuevo
       printf '# Tu opción predeterminada, guardada por nombre para que no cambie al ocultar entradas.\n'
       printf "GRUB_DEFAULT='%s'\n" "${2//\'/\'\\\'\'}"
     fi
+    local espera; espera="$(espera_a_usar)"
+    if [[ -n $espera ]]; then
+      printf '# Tiempo de espera del menú (-1 = sin límite). Al acabar arranca la opción predeterminada.\n'
+      printf 'GRUB_TIMEOUT=%s\nGRUB_TIMEOUT_STYLE=menu\n' "$espera"
+      printf '# Ubuntu usa este otro tras un arranque fallido y, en algunos equipos UEFI, siempre.\n'
+      printf 'GRUB_RECORDFAIL_TIMEOUT=%s\n' "$espera"
+    fi
     case "$(valor_config GRUB_TERMINAL_OUTPUT)$(valor_config GRUB_TERMINAL)" in
       *console*) printf '# El tema necesita modo gráfico.\nGRUB_TERMINAL_OUTPUT=gfxterm\n' ;;
     esac
-  } >"$1"
-  chmod 0644 "$1"
+  } | escribir_atomico "$1" 0644
 }
 
 # Decide cómo queda la opción predeterminada tras ocultar entradas.
@@ -426,6 +516,11 @@ preparar_copias() {  # modo(aplicar|restaurar)
       base="$(basename "$f")"
       escribir_envoltorio "$TMP/grub.d/$base$SUFIJO" "$base"
     done < <(generadores_a_envolver)
+    rm -f "$TMP/grub.d/$(basename "$MENU_ORDEN")"
+    if [[ -n $CONSOLIDAR ]]; then
+      while read -r f; do chmod a-x "$TMP/grub.d/$(basename "$f")"; done <<<"$CONSOLIDAR"
+      escribir_menu_orden "$TMP/grub.d/$(basename "$MENU_ORDEN")"
+    fi
     escribir_dropin "$TMP/default.d/$(basename "$DROPIN")" "$DEFAULT_NUEVO"
   else
     while read -r f; do
@@ -454,7 +549,8 @@ generar_aislado() {  # salida
         mount --bind "$2" /etc/default/grub.d
         [ -n "$4" ] && mount --bind "$4" "$5"
         grub-mkconfig -o "$3"
-      ' _ "$TMP/grub.d" "$TMP/default.d" "$salida" "$tema" "$TEMA_DESTINO" >"$TMP/mkconfig.log" 2>&1; then
+      ' _ "$TMP/grub.d" "$TMP/default.d" "$salida" "$tema" "$TEMA_DESTINO" \
+      >"$TMP/mkconfig.log" 2>&1; then
     fallo "No se pudo generar el menú de prueba. Detalle:"
     sed 's/^/      /' "$TMP/mkconfig.log" | tail -n 20 >&2
     return 1
@@ -462,10 +558,13 @@ generar_aislado() {  # salida
 }
 
 # --- Validación -------------------------------------------------------------
-# Comprueba que un grub.cfg es seguro de instalar. modo: aplicar | restaurar
+# Comprueba que un grub.cfg es seguro de instalar. modo: aplicar | restaurar | deshacer
 validar() {
-  local cfg=$1 modo=$2 errores=0 tipo id clases tit clave kub linux_ruta def ref
-  declare -A nuevas=()
+  local cfg=$1 modo=$2 errores=0 tipo id clases tit clave kub linux_ruta def ref espera reales k
+  declare -A nuevas=() elegidas_ocultas=()
+  while IFS= read -r k; do
+    if [[ -n $k ]]; then elegidas_ocultas[$k]=1; fi
+  done <<<"$OCULTAS_FINAL"
 
   if grub-script-check "$cfg" 2>"$TMP/check.log"; then
     ok "Sintaxis del menú correcta (grub-script-check)."
@@ -480,9 +579,18 @@ validar() {
   done < <(entradas "$cfg")
 
   # 1. Todas las entradas actuales que no se ocultan deben seguir existiendo.
-  while IFS=$'\037' read -r tipo id clases tit; do
+  #    (Al deshacer se vuelve a una lista anterior, que puede tener menos.)
+  [[ $modo == deshacer ]] || while IFS=$'\037' read -r tipo id clases tit; do
     [[ $modo == aplicar ]] && es_oculta "$tipo" "$id" "$clases" && continue
     clave="$(clave_de "$id" "$tit")"
+    if [[ $modo == aplicar && -n ${elegidas_ocultas[$clave]-} ]]; then
+      if [[ -n ${nuevas[$clave]-} ]]; then
+        fallo "Sigue apareciendo aunque la ocultaste: $tit"; errores=$((errores + 1))
+      else
+        ok "Se oculta, como elegiste: $tit"
+      fi
+      continue
+    fi
     if [[ -n ${nuevas[$clave]-} || -n ${nuevas["titulo:$tit"]-} ]]; then
       ok "Se mantiene: $tit"
     else
@@ -519,9 +627,37 @@ validar() {
     fallo "La opción predeterminada «$ref» no existe en el menú nuevo."; errores=$((errores + 1))
   fi
 
-  # 4. El tema se carga (solo al aplicar).
+  # 4. Orden elegido y tiempo de espera (solo al aplicar).
+  if [[ $modo == aplicar && -n $ORDEN_FINAL ]]; then
+    reales="$(while IFS=$'\037' read -r tipo id clases tit; do
+        if ! es_oculta "$tipo" "$id" "$clases"; then printf '%s\n' "$(clave_de "$id" "$tit")"; fi
+      done < <(entradas "$cfg"))"
+    if [[ $reales == "$ORDEN_FINAL" ]]; then
+      ok "Las entradas salen solo las elegidas y en tu orden."
+    else
+      fallo "Las entradas no salen como las elegiste."; errores=$((errores + 1))
+    fi
+    for k in "${!elegidas_ocultas[@]}"; do
+      if [[ -n ${nuevas[$k]-} ]]; then
+        fallo "Sigue apareciendo aunque la ocultaste: ${CAT_TIT[$k]-$k}"; errores=$((errores + 1))
+      fi
+    done
+  fi
+  espera="$(espera_a_usar)"
+  if [[ $modo == aplicar && -n $espera ]]; then
+    # Todas las esperas del menú deben ser la elegida (el 10 de os-prober solo actúa si es 0).
+    if grep -qE "^[[:space:]]*set timeout=${espera}[[:space:]]*\$" "$cfg" \
+       && ! grep -E '^[[:space:]]*set timeout=' "$cfg" | grep -vqE "set timeout=(${espera}|10)[[:space:]]*\$"; then
+      ok "Tiempo de espera: $(texto_espera "$espera")."
+    else
+      fallo "El tiempo de espera no quedó en $(texto_espera "$espera")."; errores=$((errores + 1))
+    fi
+  fi
+
+  # 5. El tema se carga (solo al aplicar).
   if [[ $modo == aplicar ]]; then
-    if grep -q "^set theme=.*$APP/theme.txt" "$cfg"; then
+    # En la prueba aislada el tema está en una carpeta temporal (/boot/grub/.grub-minimo.XXXX).
+    if grep -qE "^set theme=.*(/${APP}|/\.${APP}\.[^/]+)/theme\.txt" "$cfg"; then
       ok "El tema se cargará desde $TEMA_DESTINO"
     else
       aviso "GRUB no podrá leer el tema; el menú funcionará pero sin diseño nuevo."
@@ -595,14 +731,18 @@ envoltorios_creados() {  # archivos *_minimo de /etc/grub.d creados por este scr
   return 0
 }
 
-guardar_estado() {  # lista de archivos deshabilitados por este script (uno por línea)
+guardar_estado() {  # nuevos_deshabilitados [todos]
+  # Con «todos» se guardan también los deshabilitados de antes que se van a reactivar:
+  # así, si el cambio se corta a medias, --restaurar sabe qué volver a activar.
   local tmp="$ESTADO.nuevo" saved_previo=""
   [[ -f $ESTADO ]] && saved_previo="$(sed -n 's/^saved_entry_anterior=//p' "$ESTADO" | head -n1)"
   {
     printf 'version=%s\n' "$VERSION"
     printf 'fecha=%s\n' "$(date -Iseconds)"
     printf 'respaldo=%s\n' "$RESPALDO_ACTUAL"
-    { comm -12 <(generadores_deshabilitados) <(generadores_a_ocultar); printf '%s\n' "$1"; } \
+    { if [[ ${2-} == todos ]]; then generadores_deshabilitados
+      else comm -12 <(generadores_deshabilitados) <(generadores_a_ocultar); fi
+      printf '%s\n' "$1"; } \
       | sed '/^$/d' | sort -u | sed 's/^/deshabilitado=/'
     generadores_a_envolver | sed 's/^/envuelto=/'
     if [[ -n $saved_previo ]]; then
@@ -615,18 +755,32 @@ guardar_estado() {  # lista de archivos deshabilitados por este script (uno por 
 }
 
 # Aplica en el sistema real los cambios ya probados.
+# El orden está pensado para que, si se corta en cualquier punto (apagón, Ctrl+C) y
+# luego se ejecuta update-grub, cada entrada siga saliendo una vez: primero se escriben
+# los archivos nuevos (que no hacen nada mientras los originales sigan activos), luego
+# se cambian los permisos y al final se quita lo que sobra.
 cambiar_sistema() {
   local f nuevos=""
-  while read -r f; do [[ -e $f ]] && chmod a+x "$f"; done < <(generadores_a_reactivar)
   while read -r f; do
-    if [[ -x $f ]]; then chmod a-x "$f"; nuevos+="$f"$'\n'; fi
+    if [[ -x $f ]]; then nuevos+="$f"$'\n'; fi
   done < <(generadores_a_ocultar)
-  while read -r f; do rm -f "$f$SUFIJO"; done < <(envoltorios_sobrantes)
+  guardar_estado "$nuevos" todos
+  # 1. Archivos nuevos.
   while read -r f; do escribir_envoltorio "$f$SUFIJO" "$(basename "$f")"; done < <(generadores_a_envolver)
+  if [[ -n $CONSOLIDAR ]]; then escribir_menu_orden "$MENU_ORDEN"; fi
   mkdir -p "$DEFAULT_GRUB_D"
   escribir_dropin "$DROPIN" "$DEFAULT_NUEVO"
+  # 2. Permisos.
+  while read -r f; do if [[ -e $f ]]; then chmod a+x "$f"; fi; done < <(generadores_a_reactivar)
+  while read -r f; do if [[ -e $f ]]; then chmod a-x "$f"; fi; done < <(generadores_a_ocultar)
+  if [[ -n $CONSOLIDAR ]]; then
+    while read -r f; do if [[ -e $f ]]; then chmod a-x "$f"; fi; done <<<"$CONSOLIDAR"
+  fi
+  # 3. Lo que sobra.
+  while read -r f; do rm -f "$f$SUFIJO"; done < <(envoltorios_sobrantes)
+  if [[ -z $CONSOLIDAR ]]; then rm -f "$MENU_ORDEN"; fi
   guardar_estado "$nuevos"
-  [[ -n $SAVED_NUEVO ]] && grub-editenv "$GRUBENV" set saved_entry="$SAVED_NUEVO"
+  if [[ -n $SAVED_NUEVO ]]; then grub-editenv "$GRUBENV" set saved_entry="$SAVED_NUEVO"; fi
   return 0
 }
 
@@ -638,6 +792,393 @@ deshacer_sistema() {
   if [[ -f $ESTADO ]]; then
     anterior="$(sed -n 's/^saved_entry_anterior=//p' "$ESTADO" | head -n1)"
     [[ -n $anterior ]] && grub-editenv "$GRUBENV" set saved_entry="$anterior"
+  fi
+  return 0
+}
+
+# --- Entradas elegidas, su orden y el tiempo de espera ------------------------
+# Las entradas se identifican por su id de GRUB («id:…») o, si no tienen, por su
+# título («titulo:…»): no cambian al actualizar el kernel ni al reordenar.
+
+orden_a_usar() {  # claves visibles elegidas, en orden (vacío = todas, orden normal)
+  if (( ENTRADAS_FIJADAS )); then [[ -n $ORDEN_ELEGIDO ]] && printf '%s\n' "$ORDEN_ELEGIDO"
+  elif [[ -f $PREFERENCIAS ]]; then sed -n 's/^entrada=//p' "$PREFERENCIAS"
+  fi
+  return 0
+}
+
+ocultas_a_usar() {
+  if (( ENTRADAS_FIJADAS )); then [[ -n $OCULTAS_ELEGIDAS ]] && printf '%s\n' "$OCULTAS_ELEGIDAS"
+  elif [[ -f $PREFERENCIAS ]]; then sed -n 's/^oculta=//p' "$PREFERENCIAS"
+  fi
+  return 0
+}
+
+espera_a_usar() {  # segundos, -1 (sin límite) o vacío (el de /etc/default/grub)
+  if (( ESPERA_FIJADA )); then printf '%s' "$ESPERA"; else preferencia espera; fi
+}
+
+texto_espera() {
+  case $1 in
+    -1) printf 'sin límite (espera hasta que elijas)' ;;
+    "") local s; s="$(valor_config GRUB_TIMEOUT)"
+        printf 'el de tu sistema, %s s (de /etc/default/grub)' "${s:-5}" ;;
+    *)  printf '%s s' "$1" ;;
+  esac
+}
+
+leer_espera() {  # texto → ESPERA; 1 si no es válido
+  case ${1,,} in
+    sin-limite|sin-límite|sinlimite|ilimitado|ilimitada|infinito|-1) ESPERA=-1 ;;
+    sistema|normal|predeterminada) ESPERA="" ;;
+    *) [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 600 )) || return 1
+       ESPERA=$((10#$1)) ;;
+  esac
+  ESPERA_FIJADA=1
+}
+
+# Generadores de /etc/grub.d que dan entradas en este grub.cfg.
+fuentes_con_entradas() {
+  awk '
+    /^### BEGIN \/etc\/grub\.d\// { sec = $3; sub(/.*\//, "", sec); next }
+    /^### END / { sec = ""; next }
+    sec != "" && /^[ \t]*(menuentry|submenu)[ \t]/ { print sec }' "$1" | sort -u
+}
+
+# Genera, aislado, el menú completo (sin filtrar ni ordenar) y lee sus entradas.
+generar_catalogo() {
+  titulo "Buscando las entradas que genera GRUB (Linux, Windows, otras particiones…)"
+  local guardado=$CONSOLIDAR
+  CONSOLIDAR=""
+  preparar_copias aplicar
+  CONSOLIDAR=$guardado
+  generar_aislado "$TMP/base.cfg" || return 1
+  BASE="$TMP/base.cfg"
+  local tipo id clases tit k
+  CAT_CLAVES=(); CAT_TIT=(); CAT_TIPO=()
+  while IFS=$'\037' read -r tipo id clases tit; do
+    es_oculta "$tipo" "$id" "$clases" && continue
+    k="$(clave_de "$id" "$tit")"
+    [[ -n ${CAT_TIT[$k]+x} ]] && continue
+    CAT_CLAVES+=("$k"); CAT_TIT[$k]=$tit; CAT_TIPO[$k]=$tipo
+  done < <(entradas "$BASE")
+  (( ${#CAT_CLAVES[@]} )) || { fallo "GRUB no generó ninguna entrada."; return 1; }
+}
+
+clave_kubuntu() {  # clave de la entrada del Linux de este equipo (vacío si no hay)
+  local id; id="$(entrada_kubuntu "$BASE")"
+  [[ -n $id ]] && printf 'id:%s' "$id"
+  return 0
+}
+
+# Reparte el catálogo en LISTA_VISIBLES (en tu orden) y LISTA_OCULTAS. Las entradas que
+# no están en tu lista ni en las ocultas (un sistema nuevo) van al final, visibles.
+calcular_lista() {
+  local k orden ocultas kub
+  local -A usado=() oculta=()
+  LISTA_VISIBLES=(); LISTA_OCULTAS=(); NUEVAS=()
+  orden="$(orden_a_usar)"; ocultas="$(ocultas_a_usar)"
+  if [[ -z $orden ]]; then LISTA_VISIBLES=("${CAT_CLAVES[@]}"); return 0; fi
+  kub="$(clave_kubuntu)"
+  while IFS= read -r k; do
+    if [[ -n $k && -n ${CAT_TIT[$k]+x} ]]; then oculta[$k]=1; fi
+  done <<<"$ocultas"
+  if [[ -n $kub && -n ${oculta[$kub]-} ]]; then
+    oculta[$kub]=""
+    aviso "«${CAT_TIT[$kub]}» no se puede ocultar (es este sistema); se deja visible."
+  fi
+  while IFS= read -r k; do
+    [[ -n $k && -n ${CAT_TIT[$k]+x} && -z ${usado[$k]-} && -z ${oculta[$k]-} ]] || continue
+    LISTA_VISIBLES+=("$k"); usado[$k]=1
+  done <<<"$orden"
+  for k in "${CAT_CLAVES[@]}"; do
+    [[ -n ${usado[$k]-} ]] && continue
+    if [[ -n ${oculta[$k]-} ]]; then LISTA_OCULTAS+=("$k")
+    else LISTA_VISIBLES+=("$k"); NUEVAS+=("$k")
+    fi
+  done
+}
+
+mostrar_lista() {  # lista numerada: primero las visibles en su orden, luego las ocultas
+  local i=1 k ic
+  for k in "${LISTA_VISIBLES[@]}"; do
+    printf '    %s%2d)%s %s✓%s %s\n' "$B" "$i" "$R" "$VERDE" "$R" "${CAT_TIT[$k]}"; i=$((i + 1))
+  done
+  for k in "${LISTA_OCULTAS[@]}"; do
+    printf '    %s%2d)%s %s· %s (oculta)%s\n' "$B" "$i" "$R" "$GRIS" "${CAT_TIT[$k]}" "$R"; i=$((i + 1))
+  done
+}
+
+# Interpreta «2 1 4» sobre la lista mostrada. Rellena ORDEN_ELEGIDO y OCULTAS_ELEGIDAS.
+interpretar_eleccion() {  # texto
+  local texto=${1//,/ } n k kub orden="" ocultas="" primero
+  local vista=("${LISTA_VISIBLES[@]}" "${LISTA_OCULTAS[@]}")
+  local -A elegido=()
+  [[ $texto =~ ^[[:space:]0-9]+$ ]] || { fallo "Escribe solo números separados por espacios, por ejemplo «2 1 4»."; return 1; }
+  for n in $texto; do
+    n=$((10#$n))
+    (( n >= 1 && n <= ${#vista[@]} )) || { fallo "No hay ninguna entrada con el número $n."; return 1; }
+    k=${vista[n-1]}
+    [[ -n ${elegido[$k]-} ]] && { fallo "El $n está repetido."; return 1; }
+    elegido[$k]=1; orden+="$k"$'\n'
+  done
+  [[ -n $orden ]] || { fallo "Elige al menos una entrada."; return 1; }
+  kub="$(clave_kubuntu)"
+  if [[ -n $kub && -z ${elegido[$kub]-} ]]; then
+    fallo "«${CAT_TIT[$kub]}» tiene que estar en la lista: es este sistema, desde el que se cambia el menú."
+    return 1
+  fi
+  primero="${orden%%$'\n'*}"
+  if [[ ${CAT_TIPO[$primero]} == submenu ]]; then
+    fallo "La primera no puede ser «${CAT_TIT[$primero]}»: es un submenú y no arranca nada por sí sola."
+    return 1
+  fi
+  for k in "${vista[@]}"; do
+    if [[ -z ${elegido[$k]-} ]]; then ocultas+="$k"$'\n'; fi
+  done
+  ORDEN_ELEGIDO="${orden%$'\n'}"; OCULTAS_ELEGIDAS="${ocultas%$'\n'}"; ENTRADAS_FIJADAS=1
+}
+
+pedir_entradas() {
+  local r
+  calcular_lista
+  titulo "Entradas del menú de arranque"
+  info "Con ✓ las que se ven ahora, en su orden; el número sirve para elegirlas."
+  mostrar_lista
+  printf '\n'
+  info "Escribe los números de las que quieres ver, en el orden en que quieres verlas."
+  info "Por ejemplo «2 1 4»: se verían solo esas tres, primero la 2."
+  info "La primera de tu lista es la que arranca sola cuando se acaba el tiempo de espera."
+  info "Enter sin escribir nada: dejarlo como está  ·  t: todas, en el orden normal"
+  while :; do
+    read -r -p "  Entradas: " r || exit 0
+    if [[ -z ${r//[[:space:]]/} ]]; then info "Sin cambios en las entradas."; return 0; fi
+    if [[ $r =~ ^[[:space:]]*[tT][[:space:]]*$ ]]; then
+      ENTRADAS_FIJADAS=1; ORDEN_ELEGIDO=""; OCULTAS_ELEGIDAS=""; return 0
+    fi
+    interpretar_eleccion "$r" && return 0
+  done
+}
+
+pedir_espera() {
+  local r s
+  titulo "Tiempo de espera del menú"
+  info "Ahora: $(texto_espera "$(espera_a_usar)")"
+  info "1) Sin límite: el menú espera hasta que elijas una opción"
+  info "2) Un número de segundos: al acabar arranca la opción predeterminada"
+  info "   (la primera de tu lista, si elegiste qué entradas ver y su orden)"
+  info "3) Dejar $(texto_espera "")"
+  while :; do
+    read -r -p "  Elige [1-3]: " r || exit 0
+    case $r in
+      1) leer_espera -1; return 0 ;;
+      2) while :; do
+           read -r -p "  Segundos (1-600): " s || exit 0
+           leer_espera "$s" && [[ $ESPERA != -1 ]] && return 0
+           fallo "Escribe un número entre 1 y 600."
+         done ;;
+      3) leer_espera sistema; return 0 ;;
+      *) fallo "Elige 1, 2 o 3." ;;
+    esac
+  done
+}
+
+# Catálogo, elección y orden. Si no hay orden elegido, el menú queda como siempre.
+preparar_entradas() {
+  local k i
+  ORDEN_FINAL=""; OCULTAS_FINAL=""; ORDEN_GUARDAR=""; OCULTAS_GUARDAR=""; CONSOLIDAR=""
+  if (( ! PEDIR_ENTRADAS )) && [[ -z $LISTA_ENTRADAS && -z "$(orden_a_usar)" ]]; then return 0; fi
+  generar_catalogo || morir "No se cambió nada."
+  if (( PEDIR_ENTRADAS )); then
+    pedir_entradas
+  elif [[ -n $LISTA_ENTRADAS ]]; then
+    calcular_lista
+    interpretar_eleccion "$LISTA_ENTRADAS" || morir "Revisa los números con --listar-entradas. No se cambió nada."
+  fi
+  calcular_lista
+  [[ -z "$(orden_a_usar)" ]] && return 0
+  (( ${#LISTA_VISIBLES[@]} )) || { aviso "Tu lista no coincide con ninguna entrada; se muestran todas."; return 0; }
+  for k in "${NUEVAS[@]}"; do aviso "Entrada que no estaba en tu lista; se mostrará al final: ${CAT_TIT[$k]}"; done
+  true
+  ORDEN_FINAL="$(printf '%s\n' "${LISTA_VISIBLES[@]}")"
+  if (( ${#LISTA_OCULTAS[@]} )); then OCULTAS_FINAL="$(printf '%s\n' "${LISTA_OCULTAS[@]}")"; fi
+  # Se recuerdan también las que hoy no aparecen (un disco desconectado, por ejemplo),
+  # para que, cuando vuelvan, sigan ocultas o en su sitio.
+  ORDEN_GUARDAR="$( { printf '%s\n' "$ORDEN_FINAL"
+      orden_a_usar | while IFS= read -r k; do
+        if [[ -n $k && -z ${CAT_TIT[$k]+x} ]]; then printf '%s\n' "$k"; fi
+      done
+    } | sed '/^$/d')"
+  OCULTAS_GUARDAR="$( { printf '%s\n' "$OCULTAS_FINAL"
+      ocultas_a_usar | while IFS= read -r k; do
+        if [[ -n $k && -z ${CAT_TIT[$k]+x} ]]; then printf '%s\n' "$k"; fi
+      done
+    } | sed '/^$/d')"
+  # La predeterminada (la que arranca al acabarse el tiempo) es la primera entrada.
+  for i in "${!LISTA_VISIBLES[@]}"; do
+    k=${LISTA_VISIBLES[i]}
+    [[ ${CAT_TIPO[$k]} == menuentry ]] && break
+  done
+  DEFAULT_TITULO=${CAT_TIT[$k]}
+  case $k in
+    id:*) DEFAULT_NUEVO=${k#id:} ;;
+    *) if [[ $k == *'>'* ]]; then DEFAULT_NUEVO=$i; else DEFAULT_NUEVO=${k#titulo:}; fi ;;
+  esac
+  SAVED_NUEVO=""
+  if [[ "$(valor_config GRUB_DEFAULT)" == saved ]]; then
+    aviso "Tenías «arrancar la última opción usada»; con tu lista, al acabarse el tiempo"
+    aviso "arrancará siempre la primera ($DEFAULT_TITULO)."
+  fi
+  planear_consolidacion
+}
+
+# Los generadores con entradas pasan a ejecutarse desde MENU_ORDEN (los originales
+# quedan sin permiso de ejecución, como los demás que oculta este script).
+planear_consolidacion() {
+  local g f originales=""
+  CONSOLIDAR=""
+  [[ -z $ORDEN_FINAL ]] && return 0
+  while read -r g; do
+    [[ -z $g || $g == 00_header || $g == "$(basename "$MENU_ORDEN")" ]] && continue
+    f="$GRUB_D/$g"
+    CONSOLIDAR+="$f"$'\n'
+    [[ $g == *"$SUFIJO" ]] || originales+="$f"$'\n'
+  done < <(fuentes_con_entradas "$BASE")
+  CONSOLIDAR="$(sed '/^$/d' <<<"$CONSOLIDAR")"
+  OCULTAR="$(printf '%s\n%s\n' "$OCULTAR" "$originales" | sed '/^$/d' | sort -u)"
+}
+
+escribir_menu_orden() {  # destino
+  {
+    cat <<'EOF'
+#!/bin/sh
+# Creado por GRUB-MINIMO (grub-minimo.sh). Para quitarlo usa: grub-minimo.sh --restaurar
+#
+# Ejecuta los generadores de FUENTES (que quedan sin permiso de ejecución, sin cambiar
+# su contenido), quita las entradas de OCULTAS y pone el resto en el orden de ORDEN.
+# Una entrada que no esté en ninguna de las dos listas (un sistema nuevo, por ejemplo)
+# se muestra al final. Si algo sale mal, se muestran todas tal cual.
+# Si un generador vuelve a ser ejecutable (por ejemplo, tras actualizar GRUB), aquí se
+# salta: grub-mkconfig ya lo ejecuta por su cuenta y no se duplican entradas.
+set -e
+EOF
+    printf "FUENTES=\$(cat <<'FIN_FUENTES'\n%s\nFIN_FUENTES\n)\n" "$(sed 's|.*/||' <<<"$CONSOLIDAR")"
+    printf "ORDEN=\$(cat <<'FIN_ORDEN'\n%s\nFIN_ORDEN\n)\n" "$ORDEN_GUARDAR"
+    printf "OCULTAS=\$(cat <<'FIN_OCULTAS'\n%s\nFIN_OCULTAS\n)\n" "$OCULTAS_GUARDAR"
+    cat <<'EOF'
+
+dir="$(dirname "$(readlink -f "$0")")"
+todo="$(mktemp)"; elegido="$(mktemp)"
+trap 'rm -f "$todo" "$elegido"' EXIT
+for g in $FUENTES; do
+  f="$dir/$g"
+  [ -f "$f" ] || continue
+  [ -x "$f" ] && continue
+  interprete="$(sed -n '1s/^#![[:space:]]*//p' "$f")"
+  ${interprete:-/bin/sh} "$f" >>"$todo"
+done
+
+if ORDEN="$ORDEN" OCULTAS="$OCULTAS" awk '
+  function cadena(s,   c, q, r, i) {   # lee una cadena entre comillas al inicio de s
+    q = substr(s, 1, 1); r = ""; i = 2
+    if (q != "\047" && q != "\"") { match(s, /^[^ \t]+/); RESTO = substr(s, RLENGTH + 1); return substr(s, 1, RLENGTH) }
+    while (i <= length(s)) {
+      c = substr(s, i, 1)
+      if (q == "\"" && c == "\\") { r = r substr(s, i + 1, 1); i += 2; continue }
+      if (c == q) {
+        if (q == "\047" && substr(s, i, 4) == "\047\\\047\047") { r = r "\047"; i += 4; continue }
+        RESTO = substr(s, i + 1); return r
+      }
+      r = r c; i++
+    }
+    RESTO = ""; return r
+  }
+  function clave(linea,   resto, tit, n, p, k, id) {
+    resto = linea; sub(/^(menuentry|submenu)[ \t]+/, "", resto)
+    tit = cadena(resto); resto = RESTO; id = ""
+    n = split(resto, p, /[ \t]+/)
+    for (k = 1; k < n; k++) if (p[k] == "$menuentry_id_option") { id = p[k + 1]; gsub(/[\047"]/, "", id) }
+    return (id != "") ? "id:" id : "titulo:" tit
+  }
+  # Un «bloque» es una instrucción de primer nivel completa (una entrada, un if…fi, una
+  # función). Los bloques sin entradas (funciones, variables) van primero, en su orden;
+  # los que tienen entradas, en el orden elegido; los que se quedan sin ninguna, fuera.
+  function cerrar() {
+    if (texto != "") {
+      if (!tiene) previo = previo texto
+      else if (quedan) { nb++; bloque[nb] = texto; prio[nb] = pri }
+    }
+    texto = ""; tiene = 0; quedan = 0; pri = 0
+  }
+  BEGIN {
+    n = split(ENVIRON["ORDEN"], a, "\n")
+    for (i = 1; i <= n; i++) if (a[i] != "" && !(a[i] in pos)) pos[a[i]] = i
+    n = split(ENVIRON["OCULTAS"], a, "\n")
+    for (i = 1; i <= n; i++) if (a[i] != "") oculta[a[i]] = 1
+  }
+  {
+    linea = $0; sub(/^[ \t]+/, "", linea)
+    if (saltar) {
+      if (linea ~ /\{[ \t]*$/) sp++
+      else if (linea ~ /^\}[ \t]*$/) sp--
+      if (sp == 0) { saltar = 0; if (llaves == 0 && ctrl == 0) cerrar() }
+      next
+    }
+    if (llaves == 0 && linea ~ /^(menuentry|submenu)[ \t]/) {
+      k = clave(linea); tiene = 1; total++
+      if (k in oculta) {
+        if (linea ~ /\{[ \t]*$/) { saltar = 1; sp = 1 } else if (ctrl == 0) cerrar()
+        next
+      }
+      quedan++; vistas++
+      if (!pri) pri = (k in pos) ? pos[k] : 100000 + total
+      if ($0 !~ /--class/) sub(/[ \t]*\{[ \t]*$/, " --class os {")
+    }
+    if (texto == "" && linea == "") next
+    texto = texto $0 "\n"
+    if (linea ~ /\{[ \t]*$/) llaves++
+    else if (linea ~ /^\}[ \t]*$/ && llaves > 0) llaves--
+    if (llaves == 0) {
+      w = linea; sub(/[ \t;].*/, "", w)
+      if (w == "if" || w == "for" || w == "while" || w == "until") ctrl++
+      if ((w == "fi" || w == "done" || linea ~ /;[ \t]*(fi|done)[ \t]*$/) && ctrl > 0) ctrl--
+      if (ctrl == 0) cerrar()
+    }
+  }
+  END {
+    cerrar()
+    if (vistas == 0 || llaves != 0 || ctrl != 0) exit 3
+    for (i = 2; i <= nb; i++) {
+      b = bloque[i]; p = prio[i]
+      for (j = i - 1; j >= 1 && prio[j] > p; j--) { bloque[j + 1] = bloque[j]; prio[j + 1] = prio[j] }
+      bloque[j + 1] = b; prio[j + 1] = p
+    }
+    printf "%s", previo
+    for (i = 1; i <= nb; i++) printf "%s", bloque[i]
+  }
+' "$todo" >"$elegido"; then
+  cat "$elegido"
+else
+  echo "GRUB-MINIMO: no se pudo aplicar tu orden; se muestran todas las entradas." >&2
+  cat "$todo"
+fi
+EOF
+  } | escribir_atomico "$1" 0755
+}
+
+resumen_eleccion() {
+  local espera k
+  espera="$(espera_a_usar)"
+  printf '\n'
+  info "Tiempo de espera: $(texto_espera "$espera")"
+  if [[ -n $DEFAULT_TITULO ]]; then
+    if [[ $espera == -1 ]]; then info "Al abrir el menú queda marcada: $DEFAULT_TITULO"
+    else info "Si no eliges nada, arranca: $DEFAULT_TITULO"
+    fi
+  fi
+  if [[ -n $OCULTAS_FINAL ]]; then
+    info "Ocultas por ti:"
+    while IFS= read -r k; do info "  · ${CAT_TIT[$k]}"; done <<<"$OCULTAS_FINAL"
   fi
   return 0
 }
@@ -714,6 +1255,7 @@ fondo_a_usar() {  # → ruta de la imagen que llevará el tema (vacío = fondo l
 
 entradas_visibles() {  # cuántas entradas tendrá el menú tras ocultar las que sobran
   local tipo id clases tit n=0
+  if [[ -n $ORDEN_FINAL ]]; then wc -l <<<"$ORDEN_FINAL" | tr -d ' '; return 0; fi
   while IFS=$'\037' read -r tipo id clases tit; do
     es_oculta "$tipo" "$id" "$clases" || n=$((n + 1))
   done < <(entradas "$GRUB_CFG")
@@ -781,7 +1323,15 @@ estilo_iconos() {
 }
 
 guardar_preferencias() {
-  printf 'iconos=%s\n' "$(estilo_iconos)" >"$PREFERENCIAS.nuevo"
+  local espera; espera="$(espera_a_usar)"
+  {
+    printf 'iconos=%s\n' "$(estilo_iconos)"
+    [[ -n $espera ]] && printf 'espera=%s\n' "$espera"
+    if [[ -n $ORDEN_FINAL ]]; then
+      sed '/^$/d; s/^/entrada=/' <<<"$ORDEN_GUARDAR"
+      sed '/^$/d; s/^/oculta=/' <<<"$OCULTAS_GUARDAR"
+    fi
+  } >"$PREFERENCIAS.nuevo"
   mv -f "$PREFERENCIAS.nuevo" "$PREFERENCIAS"
 }
 
@@ -801,6 +1351,7 @@ accion_aplicar() {  # solo_ver(0|1)
   preparar_fondo
   planear_predeterminada
   planear_generadores
+  preparar_entradas
   preparar_tema
 
   titulo "Generando el menú nuevo en un entorno aislado"
@@ -816,6 +1367,7 @@ accion_aplicar() {  # solo_ver(0|1)
 
   titulo "Así quedará tu menú"
   mostrar_menu "$TMP/grub.cfg.prueba"
+  resumen_eleccion
 
   if (( solo_ver )); then
     cp "$TMP/grub.cfg.prueba" "$RESPALDOS/vista-previa.grub.cfg"
@@ -832,6 +1384,7 @@ accion_aplicar() {  # solo_ver(0|1)
 
   titulo "Aplicando"
   esperar_paquetes
+  trap '' INT TERM HUP   # de aquí al final no se deja cortar con Ctrl+C
   respaldar
   instalar_tema
   cambiar_sistema
@@ -841,10 +1394,10 @@ accion_aplicar() {  # solo_ver(0|1)
   # update-grub en el futuro, y se valida otra vez antes de instalar.
   if ! grub-mkconfig -o "$TMP/grub.cfg.final" >"$TMP/mkconfig.log" 2>&1 \
      || ! validar "$TMP/grub.cfg.final" aplicar >/dev/null; then
-    fallo "La generación final falló; deshago los cambios."
-    deshacer_sistema
+    fallo "La generación final falló; vuelvo a dejar todo como estaba."
+    sed 's/^/      /' "$TMP/mkconfig.log" | tail -n 20 >&2
+    restaurar_archivos "$RESPALDO_ACTUAL" || fallo "No pude volver atrás solo; usa: sudo bash $0 --restaurar"
     deshacer_tema
-    rm -f "$ESTADO"
     morir "Tu menú no se tocó. Respaldo en $RESPALDO_ACTUAL"
   fi
   cp "$TMP/grub.cfg.final" "$RESPALDO_ACTUAL/grub.cfg.instalado"
@@ -853,7 +1406,9 @@ accion_aplicar() {  # solo_ver(0|1)
   guardar_preferencias
 
   titulo "Listo"
-  info "Reinicia para ver el nuevo menú. Si algo no te gusta: sudo bash $0 --restaurar"
+  info "Reinicia para ver el nuevo menú."
+  info "Si algo no te gusta: sudo bash $0 --deshacer (vuelve a como estaba antes de este cambio)"
+  info "o sudo bash $0 --restaurar (quita GRUB-MINIMO del todo)."
   info "Si GRUB se actualiza y vuelven a aparecer opciones, ejecuta otra vez --aplicar."
 }
 
@@ -879,6 +1434,7 @@ accion_restaurar() {
 
   titulo "Restaurando"
   esperar_paquetes
+  trap '' INT TERM HUP
   respaldar
   deshacer_sistema
   if ! grub-mkconfig -o "$TMP/grub.cfg.final" >"$TMP/mkconfig.log" 2>&1 \
@@ -894,11 +1450,74 @@ accion_restaurar() {
   titulo "Listo: tu menú volvió a como estaba"
 }
 
+accion_listar() {
+  planear_predeterminada >/dev/null
+  planear_generadores
+  generar_catalogo || morir "No se pudo leer el menú."
+  calcular_lista
+  titulo "Entradas del menú de arranque"
+  mostrar_lista
+  printf '\n'
+  info "Para ver solo algunas y en tu orden:  sudo bash $0 --aplicar --entradas \"2 1 4\""
+  info "Para volver a verlas todas:            sudo bash $0 --aplicar --todas-las-entradas"
+}
+
+# Vuelve a la configuración que había justo antes del último --aplicar o --deshacer.
+accion_deshacer() {
+  local prev=""
+  [[ -f $ESTADO ]] && prev="$(sed -n 's/^respaldo=//p' "$ESTADO" | head -n1)"
+  [[ -n $prev && -f $prev/respaldo.tar.gz ]] \
+    || morir "No encuentro el respaldo del último cambio. Para quitar GRUB-MINIMO del todo usa --restaurar."
+  [[ -e $prev/estado ]] \
+    || morir "Ese respaldo es de una versión anterior del script y no sé deshacerlo con seguridad. Usa --restaurar."
+  titulo "Menú actual"
+  mostrar_menu "$GRUB_CFG"
+
+  titulo "Generando el menú de antes del último cambio en un entorno aislado"
+  info "Respaldo: $prev"
+  rm -rf "$TMP/grub.d" "$TMP/default.d"
+  cp -a "$GRUB_D" "$TMP/grub.d"
+  mkdir -p "$TMP/default.d"
+  [[ -d $DEFAULT_GRUB_D ]] && cp -a "$DEFAULT_GRUB_D/." "$TMP/default.d/"
+  aplicar_respaldo "$prev" "$TMP/grub.d" "$TMP/default.d" || morir "El respaldo está dañado. No se cambió nada."
+  generar_aislado "$TMP/grub.cfg.prueba" || morir "No se cambió nada."
+
+  titulo "Comprobaciones de seguridad"
+  validar "$TMP/grub.cfg.prueba" deshacer || morir "Ese menú no es seguro. No se cambió nada."
+
+  titulo "Así quedará tu menú"
+  mostrar_menu "$TMP/grub.cfg.prueba"
+  printf '\n'
+  confirmar "¿Volver a este menú?" || { info "Cancelado. No se cambió nada."; return 0; }
+
+  titulo "Deshaciendo"
+  esperar_paquetes
+  trap '' INT TERM HUP
+  respaldar
+  if ! restaurar_archivos "$prev" \
+     || ! grub-mkconfig -o "$TMP/grub.cfg.final" >"$TMP/mkconfig.log" 2>&1 \
+     || ! validar "$TMP/grub.cfg.final" deshacer >/dev/null; then
+    fallo "No se pudo; vuelvo a dejar todo como estaba."
+    restaurar_archivos "$RESPALDO_ACTUAL" || fallo "No pude volver atrás solo; usa: sudo bash $0 --restaurar"
+    morir "Tu menú no se tocó. Respaldo en $RESPALDO_ACTUAL"
+  fi
+  instalar_cfg "$TMP/grub.cfg.final"
+  [[ -s $prev/estado ]] || rm -rf "$TEMA_DESTINO"   # antes no estaba aplicado
+  titulo "Listo: volviste a como estaba antes del último cambio"
+  info "El aspecto (iconos, fondo) se queda como ahora; vuelve a elegirlo si quieres."
+}
+
 accion_estado() {
   titulo "GRUB-MINIMO $VERSION"
   if [[ -f $DROPIN ]]; then ok "Aplicado."; else info "No aplicado."; fi
   if [[ -f $TEMA_DESTINO/fondo.jpg ]]; then ok "Con imagen de fondo."; else info "Fondo liso."; fi
   info "Iconos: $(estilo_iconos)"
+  info "Tiempo de espera: $(texto_espera "$(preferencia espera)")"
+  if [[ -n "$(orden_a_usar)" ]]; then
+    info "Entradas: solo las que elegiste, en tu orden ($(ocultas_a_usar | grep -c .) ocultas)."
+  else
+    info "Entradas: todas, en el orden normal."
+  fi
   titulo "Imágenes en $DIR_IMAGENES"
   local img d n=0
   while IFS= read -r img; do info "$(basename "$img")"; n=$((n + 1)); done < <(imagenes_disponibles)
@@ -911,7 +1530,7 @@ accion_estado() {
   (( n )) || info "Ninguno todavía."
 }
 
-ayuda() { sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; }
+ayuda() { sed -n '3,/^# =====/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 imagenes_disponibles() {  # imágenes de la carpeta Imagenes/, ordenadas por nombre
   [[ -d $DIR_IMAGENES ]] || return 0
@@ -974,23 +1593,29 @@ pedir_iconos() {
 
 menu_principal() {
   titulo "GRUB-MINIMO — menú de arranque minimalista"
-  info "1) Vista previa (no cambia nada)"
-  info "2) Aplicar"
-  info "3) Elegir imagen de fondo (de la carpeta Imagenes) y aplicar"
-  info "4) Quitar la imagen de fondo y aplicar"
-  info "5) Elegir iconos grises o a color y aplicar"
-  info "6) Restaurar el menú de antes"
-  info "7) Ver estado"
-  info "8) Salir"
-  local r; read -r -p "  Elige [1-8]: " r || exit 0
+  info " 1) Vista previa (no cambia nada)"
+  info " 2) Aplicar"
+  info " 3) Elegir qué entradas se ven y en qué orden, y aplicar"
+  info " 4) Cambiar el tiempo de espera y aplicar"
+  info " 5) Elegir imagen de fondo (de la carpeta Imagenes) y aplicar"
+  info " 6) Quitar la imagen de fondo y aplicar"
+  info " 7) Elegir iconos grises o a color y aplicar"
+  info " 8) Deshacer el último cambio"
+  info " 9) Restaurar el menú de antes (quitar GRUB-MINIMO)"
+  info "10) Ver estado"
+  info " 0) Salir"
+  local r; read -r -p "  Elige [0-10]: " r || exit 0
   case $r in
     1) accion_aplicar 1 ;;
     2) accion_aplicar 0 ;;
-    3) pedir_fondo; accion_aplicar 0 ;;
-    4) SIN_FONDO=1; accion_aplicar 0 ;;
-    5) pedir_iconos; accion_aplicar 0 ;;
-    6) accion_restaurar ;;
-    7) accion_estado ;;
+    3) PEDIR_ENTRADAS=1; accion_aplicar 0 ;;
+    4) pedir_espera; accion_aplicar 0 ;;
+    5) pedir_fondo; accion_aplicar 0 ;;
+    6) SIN_FONDO=1; accion_aplicar 0 ;;
+    7) pedir_iconos; accion_aplicar 0 ;;
+    8) accion_deshacer ;;
+    9) accion_restaurar ;;
+    10) accion_estado ;;
     *) exit 0 ;;
   esac
 }
@@ -1000,7 +1625,17 @@ main() {
   while (( $# )); do
     a=$1; shift
     case $a in
-      --vista-previa|--aplicar|--restaurar|--estado) accion=$a ;;
+      --vista-previa|--aplicar|--restaurar|--estado|--listar-entradas|--deshacer) accion=$a ;;
+      --entradas|--entradas=*)
+        if [[ $a == --entradas ]]; then
+          [[ $# -gt 0 ]] || morir "Faltan los números después de --entradas (míralos con --listar-entradas)."
+          LISTA_ENTRADAS=$1; shift
+        else LISTA_ENTRADAS="${a#--entradas=}"; fi
+        [[ -n ${LISTA_ENTRADAS//[[:space:],]/} ]] || morir "--entradas necesita números, por ejemplo \"2 1 4\"." ;;
+      --todas-las-entradas) ENTRADAS_FIJADAS=1; ORDEN_ELEGIDO=""; OCULTAS_ELEGIDAS="" ;;
+      --espera|--espera=*)
+        if [[ $a == --espera ]]; then a="${1-}"; shift || true; else a="${a#--espera=}"; fi
+        leer_espera "$a" || morir "--espera necesita segundos (1–600), «sin-limite» o «sistema»." ;;
       --fondo) [[ $# -gt 0 ]] || morir "Falta la ruta de la imagen después de --fondo."
                FONDO_ORIGEN="$(resolver_imagen "$1")"; shift ;;
       --fondo=*) FONDO_ORIGEN="$(resolver_imagen "${a#--fondo=}")" ;;
@@ -1017,12 +1652,15 @@ main() {
     esac
   done
   [[ -n $FONDO_ORIGEN ]] && (( SIN_FONDO )) && morir "Usa --fondo o --sin-fondo, no los dos."
+  [[ -n $LISTA_ENTRADAS ]] && (( ENTRADAS_FIJADAS )) && morir "Usa --entradas o --todas-las-entradas, no los dos."
   requisitos "${args[@]}"
   case $accion in
     --vista-previa) accion_aplicar 1 ;;
     --aplicar)      accion_aplicar 0 ;;
     --restaurar)    accion_restaurar ;;
     --estado)       accion_estado ;;
+    --listar-entradas) accion_listar ;;
+    --deshacer)     accion_deshacer ;;
     "")             menu_principal ;;
   esac
 }

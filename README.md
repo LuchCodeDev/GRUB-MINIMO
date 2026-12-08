@@ -29,6 +29,13 @@ y con una imagen propia.*
   completo; para que el texto se lea, la lista lleva un panel translúcido detrás.
   Acepta JPG, PNG, WEBP y lo que pueda abrir tu conversor.
 
+- **Qué entradas se ven y en qué orden:** el script muestra la lista de entradas que
+  genera GRUB (Kubuntu, Windows, otros Linux de otras particiones, Fortnite…) y tú
+  escribes los números de las que quieres ver, en el orden en que las quieres. Por
+  ejemplo, con «2 1 3» solo se ven esas tres y la 2 sale primero. Las demás se ocultan.
+- **Tiempo de espera:** sin límite (el menú espera hasta que elijas) o un número de
+  segundos (1–600). Cuando se acaba, arranca la **primera entrada de tu lista**.
+
 ## Uso
 
 ```bash
@@ -47,9 +54,45 @@ sudo bash grub-minimo.sh --aplicar --sin-fondo     # quitar la imagen
 # Iconos
 sudo bash grub-minimo.sh --aplicar --iconos color
 sudo bash grub-minimo.sh --aplicar --iconos gris
+
+# Qué entradas se ven y en qué orden
+sudo bash grub-minimo.sh --listar-entradas                 # lista numerada
+sudo bash grub-minimo.sh --aplicar --entradas "2 1 3"      # solo esas, en ese orden
+sudo bash grub-minimo.sh --aplicar --todas-las-entradas    # volver a verlas todas
+
+# Tiempo de espera
+sudo bash grub-minimo.sh --aplicar --espera 5              # 5 s y arranca la primera
+sudo bash grub-minimo.sh --aplicar --espera sin-limite     # espera hasta que elijas
+sudo bash grub-minimo.sh --aplicar --espera sistema        # el de /etc/default/grub
+
+# Deshacer el último cambio (por ejemplo, si no te gusta el orden nuevo)
+sudo bash grub-minimo.sh --deshacer
 ```
 
-La imagen y el estilo de iconos se recuerdan: al volver a ejecutar `--aplicar` se
+Desde el menú del script también están «Elegir qué entradas se ven y en qué orden» y
+«Cambiar el tiempo de espera». Así se ve la lista:
+
+```
+✦ Entradas del menú de arranque
+     1) ✓ Kubuntu
+     2) ✓ Windows Boot Manager (on /dev/nvme0n1p1)
+     3) ✓ Ubuntu 24.04.1 LTS (24.04) (on /dev/nvme0n1p7)
+     4) ✓ Advanced options for Ubuntu 24.04.1 LTS (24.04) (on /dev/nvme0n1p7)
+     5) ✓ Fortnite - Secure Boot (experimental)
+
+  Escribe los números de las que quieres ver, en el orden en que quieres verlas.
+  Entradas: 2 1 5
+```
+
+Reglas de la lista, para que nunca te quedes sin poder entrar:
+
+- **Kubuntu (el sistema desde el que usas el script) siempre tiene que estar.**
+- La primera no puede ser un submenú («Advanced options…»), porque es la que arranca sola.
+- Si más adelante aparece una entrada que no estaba en la lista (instalas otro sistema),
+  se muestra **al final** para que la veas; vuelve a elegir si quieres ocultarla.
+- Las que ocultas no se borran: siguen detectándose y vuelven con `--todas-las-entradas`.
+
+La imagen, el estilo de iconos, las entradas elegidas y el tiempo de espera se recuerdan: al volver a ejecutar `--aplicar` se
 mantienen hasta que los cambies. En el menú del script (`sudo bash grub-minimo.sh`)
 están «Elegir imagen de fondo», que lista las imágenes de `Imagenes/` (o deja escribir
 o arrastrar otra ruta), «Quitar la imagen de fondo» y «Elegir iconos grises o a color».
@@ -81,16 +124,37 @@ Recomendado: primero `--vista-previa`, revisar la lista y luego `--aplicar`.
    - siguen todas las entradas que no se ocultan (Windows, Fortnite, otros sistemas);
    - la entrada de Kubuntu existe y su kernel e initrd están en disco;
    - la opción predeterminada apunta a una entrada que existe.
-5. **Opción predeterminada estable.** Si arrancabas por número (p. ej. la 6.ª opción),
+5. **Si algo falla al instalar, vuelve solo a como estaba** (archivos, permisos,
+   estado y `grubenv`, desde el respaldo recién hecho). Y `--deshacer` vuelve a la
+   configuración de antes del último cambio, probándola primero en el entorno aislado.
+6. **Opción predeterminada estable.** Si arrancabas por número (p. ej. la 6.ª opción),
    se cambia por el nombre de esa entrada para que no apunte a otra al ocultar entradas.
-6. **Instalación atómica:** el `grub.cfg` nuevo se escribe aparte y se renombra al final.
-7. **Actualizaciones futuras:** `update-grub` (al instalar kernels) sigue funcionando
+7. **Instalación atómica y a prueba de cortes:** el `grub.cfg` nuevo se escribe aparte y se
+   renombra al final; los archivos de `/etc/grub.d` también se escriben de golpe, y los
+   cambios van en un orden en el que, aunque se vaya la luz a mitad, un `update-grub`
+   posterior sigue generando Kubuntu y Windows (probado en 101 puntos de corte).
+   Ctrl+C se ignora mientras se aplica.
+8. **Actualizaciones futuras:** `update-grub` (al instalar kernels) sigue funcionando
    igual. Si una actualización de GRUB vuelve a mostrar las opciones ocultas, basta con
    ejecutar `--aplicar` otra vez; nunca se duplican entradas.
+9. **Entradas y orden sin editar nada de GRUB.** Si eliges entradas, se crea
+   `/etc/grub.d/10_menu_minimo`, que ejecuta los generadores originales (que quedan sin
+   permiso de ejecución) y solo filtra y ordena lo que producen. Las entradas se
+   reconocen por su identificador, así que un kernel nuevo no cambia nada. Si algo
+   fallara, muestra todas las entradas tal cual en vez de dejar el menú vacío.
+10. **Tiempo de espera** en `99-grub-minimo.cfg`: `GRUB_TIMEOUT`, `GRUB_TIMEOUT_STYLE=menu`
+   y `GRUB_RECORDFAIL_TIMEOUT` (Ubuntu usa este último tras un arranque fallido y, en
+   algunos equipos UEFI, siempre; si no se cambia, verías 30 s aunque elijas otro).
 
 ## Si algo sale mal
 
+- **No te gusta el orden o el tiempo nuevo:** `--deshacer` (o elige otra vez). Solo
+  devuelve lo que cambió GRUB-MINIMO: si mientras tanto se actualizó GRUB, sus archivos
+  nuevos se quedan como están.
 - **El menú no se ve bonito pero funciona:** usa `--restaurar` desde Kubuntu.
+- **Con Secure Boot activado** el GRUB firmado de Ubuntu no deja cargar fuentes propias,
+  así que el menú usa su letra de serie (monoespaciada); colores, iconos, orden y tiempo
+  funcionan igual. Es solo aspecto.
 - **Para entrar a Windows sin GRUB:** en el HP Victus pulsa **F9** al encender y elige
   «Windows Boot Manager».
 - **Si Kubuntu no arranca** (no debería pasar): arranca con un USB de Kubuntu y ejecuta
@@ -116,10 +180,11 @@ Recomendado: primero `--vista-previa`, revisar la lista y luego `--aplicar`.
 | Archivo | Para qué |
 |---|---|
 | `/boot/grub/themes/grub-minimo/` | El tema (theme.txt, fuentes, iconos) |
-| `/etc/default/grub.d/99-grub-minimo.cfg` | Activa el tema y os-prober; guarda la opción predeterminada |
+| `/etc/default/grub.d/99-grub-minimo.cfg` | Activa el tema y os-prober; guarda la opción predeterminada y el tiempo de espera |
+| `/etc/grub.d/10_menu_minimo` | Solo si eliges entradas: muestra solo esas y en tu orden |
 | `/etc/grub.d/10_linux_minimo` | Genera la entrada de Kubuntu sin el submenú «Advanced options» |
 | `/etc/grub.d/<generador>_minimo` | Da el icono predeterminado a entradas sin icono (p. ej. `40_custom_minimo`) |
-| `/var/backups/grub-minimo/` | Respaldos, estado y tu imagen de fondo ya preparada (`fondo.jpg`) |
+| `/var/backups/grub-minimo/` | Respaldos, estado, preferencias (entradas, espera, iconos) y tu imagen de fondo (`fondo.jpg`) |
 
 ## Estructura del proyecto
 
